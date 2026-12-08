@@ -16,6 +16,7 @@ import (
 
 	"github.com/ory/fosite/handler/rfc8628"
 	"github.com/ory/fosite/internal"
+	"github.com/ory/fosite/storage"
 	"github.com/ory/fosite/token/hmac"
 	"github.com/ory/fosite/token/jwt"
 	gomock "go.uber.org/mock/gomock"
@@ -257,4 +258,70 @@ func TestDeviceToken_PopulateTokenEndpointResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeviceToken_PopulateTokenEndpointResponse_DeletesSessionBySignature(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMemoryStore()
+
+	config := &fosite.Config{
+		MinParameterEntropy:       fosite.MinParameterEntropy,
+		DeviceAndUserCodeLifespan: time.Hour * 24,
+		IDTokenLifespan:           time.Hour * 24,
+	}
+
+	deviceStrategy := &rfc8628.DefaultDeviceStrategy{
+		Enigma: &hmac.HMACStrategy{Config: &fosite.Config{GlobalSecret: []byte("foobar")}},
+		Config: config,
+	}
+
+	h := OpenIDConnectDeviceHandler{
+		OpenIDConnectRequestStorage: store,
+		DeviceCodeStrategy:          deviceStrategy,
+		Config:                      config,
+		IDTokenHandleHelper: &IDTokenHandleHelper{
+			IDTokenStrategy: &DefaultStrategy{
+				Signer: &jwt.DefaultSigner{
+					GetPrivateKey: func(ctx context.Context) (interface{}, error) {
+						return key, nil
+					},
+				},
+				Config: config,
+			},
+		},
+	}
+
+	session := &DefaultSession{
+		Claims:  &jwt.IDTokenClaims{Subject: "foo"},
+		Headers: &jwt.Headers{},
+	}
+	client := &fosite.DefaultClient{
+		ID:         "foo",
+		GrantTypes: fosite.Arguments{"urn:ietf:params:oauth:grant-type:device_code"},
+	}
+	areq := &fosite.AccessRequest{
+		GrantTypes: fosite.Arguments{"urn:ietf:params:oauth:grant-type:device_code"},
+		Request: fosite.Request{
+			Client:  client,
+			Form:    url.Values{"device_code": []string{"device_code"}},
+			Session: session,
+		},
+	}
+
+	// The OpenID Connect session is stored under the device code signature, as
+	// the storage contract requires.
+	signature, err := deviceStrategy.DeviceCodeSignature(ctx, "device_code")
+	require.NoError(t, err)
+	require.NoError(t, store.CreateOpenIDConnectSession(ctx, signature, &fosite.DeviceRequest{
+		Request: fosite.Request{
+			Client:       client,
+			GrantedScope: fosite.Arguments{"openid"},
+			Session:      session,
+		},
+	}))
+
+	require.NoError(t, h.PopulateTokenEndpointResponse(ctx, areq, fosite.NewAccessResponse()))
+
+	_, err = store.GetOpenIDConnectSession(ctx, signature, areq)
+	require.ErrorIs(t, err, ErrNoSessionFound)
 }
